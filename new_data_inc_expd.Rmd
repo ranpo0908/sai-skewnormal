@@ -1,0 +1,236 @@
+---
+title: "Check_new_income_expend"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r message=FALSE, warning=FALSE}
+library(tidyr)
+library(dplyr)
+library(quantmod)
+library(sn)
+library(ks)
+library(ggplot2)
+library(grid)
+library(MASS)     
+library(mvtnorm)  
+library(e1071)
+
+source("search_dt.R")
+```
+
+# Load data
+```{r}
+inc_food <- read.csv("./data/income-expend.csv")
+inc_totl <- read.csv("./data/total-inc-exp.csv")
+```
+
+Take a look at each data.
+
+```{r}
+head(inc_food)
+```
+
+
+# Sample moments
+```{r}
+sample_moments <- function(x, na.rm = TRUE) {
+  if (na.rm) x <- na.omit(x)
+  
+  mean_x <- mean(x)
+  var_x <- var(x)  # Sample variance (divides by n-1)
+  skew_x <- skewness(x, type = 1)   # Unbiased
+  kurt_x <- kurtosis(x, type = 1)   # Unbiased excess kurtosis
+
+  return(list(
+    mean = mean_x,
+    variance = var_x,
+    skewness = skew_x,
+    excess_kurtosis = kurt_x
+  ))
+}
+
+check_data_moment <- function(dt){
+  pp1 <- sample_moments(log(dt[,1]))
+  pp2 <- sample_moments(log(dt[,2]))
+  
+  return(do.call(rbind,lapply(list(pp1,pp2), as.data.frame)))
+}
+```
+
+
+```{r}
+check_data_moment(inc_food[1:3500,2:1])
+```
+```{r}
+# Prepare dataset
+log_data <- log(inc_food[1:3500, 2:1])
+colnames(log_data) <- c("Food Expenditure", "Total Income")
+log_data <- as.data.frame(log_data)
+
+# Open a new page for the grid layout
+grid.newpage()
+
+# Push the viewport to use layout
+pushViewport(viewport(layout = grid.layout(2, 2, widths = c(3, 1), heights = c(1, 3))))
+
+# Plot 1: Joint Contour Plot with y = x line (Position 1)
+p_joint <- ggplot(log_data, aes(`Food Expenditure`, `Total Income`)) +
+  geom_density_2d() +   # Contour lines for joint density
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +  # y = x line
+  theme_minimal()
+print(p_joint, vp = viewport(layout.pos.row = 2, layout.pos.col = 1))
+
+# Plot 2: Marginal KDE for Food Expenditure (Position 2)
+p_top <- ggplot(log_data, aes(`Food Expenditure`)) +
+  geom_density(fill = "blue", alpha = 0.5) +
+  theme_void()
+print(p_top, vp = viewport(layout.pos.row = 1, layout.pos.col = 1))
+
+# Plot 3: Marginal KDE for Total Income (Position 3)
+p_right <- ggplot(log_data, aes(`Total Income`)) +
+  geom_density(fill = "red", alpha = 0.5) +
+  coord_flip() +
+  theme_void()
+print(p_right, vp = viewport(layout.pos.row = 2, layout.pos.col = 2))
+```
+
+
+### Check the MLE
+
+Here we model the pair of data by bivariate skew normal. First, let's take a look at the MLE.
+
+```{r}
+fit.data <- msn.mle(y=log_data)
+cat("The log likelihood is:", fit.data$logL, "\n")
+print(fit.data$dp)
+```
+Then we check if the MLE satisfies our sufficient condition.
+
+```{r}
+check.para.mat(fit.data$dp,verbo = TRUE)
+```
+
+Last we take a look at the fitted contour.
+```{r}
+bivariate_skew_normal <- function(x) dmsn(x, 
+            fit.data$dp$beta, fit.data$dp$Omega, fit.data$dp$alpha)
+
+# Define grid for contour plot
+x_seq <- seq(min(log_data$`Food Expenditure`) - 1, max(log_data$`Food Expenditure`) + 1, length.out = 300)
+y_seq <- seq(min(log_data$`Total Income`) - 1, max(log_data$`Total Income`) + 1, length.out = 300)
+grid_points <- expand.grid(x = x_seq, y = y_seq)
+
+# Compute the skew normal density for each grid point
+grid_points$density <- apply(grid_points, 1, function(row) {
+  bivariate_skew_normal(c(row['x'], row['y']))
+})
+
+# Create the contour plot with scatter points
+ggplot(log_data, aes(x = `Food Expenditure`, y = `Total Income`)) +
+  geom_point(color = 'green', alpha = 0.5) +  # Scatter plot
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  geom_contour(data = grid_points, aes(x = x, y = y, z = density), color = "blue", bins=7) +  # Contour lines
+  theme_minimal() +
+  labs(title = "Bivariate Skew Normal Contour and Scatter Plot",
+       x = "Food Expenditure", y = "Household Income")
+```
+
+# Log likelihood and AIC & BIC
+```{r}
+# Estimate mean and covariance
+mu_norm <- colMeans(log_data)
+Sigma_norm <- cov(log_data)
+
+# Log-likelihood under bivariate normal
+logLik_norm <- sum(dmvnorm(log_data, mean = mu_norm, sigma = Sigma_norm, log = TRUE))
+
+# Number of parameters: 2 means + 3 cov elements (symmetric 2x2 matrix)
+k_norm <- 5
+n <- nrow(log_data)
+
+# AIC and BIC
+AIC_norm <- 2 * k_norm - 2 * logLik_norm
+BIC_norm <- log(n) * k_norm - 2 * logLik_norm
+```
+
+```{r}
+# Fit bivariate skew normal
+fit_sn <- selm(cbind(log_data$`Food Expenditure`, log_data$`Total Income`) ~ 1, family = "SN")  # SN = skew normal
+
+logLik_sn <- logLik(fit_sn)
+
+# Number of parameters: 2 location, 3 scale (cov), 2 skewness
+k_sn <- 7
+
+# AIC and BIC
+AIC_sn <- 2 * k_sn - 2 * as.numeric(logLik_sn)
+BIC_sn <- log(n) * k_sn - 2 * as.numeric(logLik_sn)
+```
+
+```{r}
+cat("Bivariate Normal:\n")
+cat("  LogLik:", logLik_norm, "\n  AIC:", AIC_norm, "\n  BIC:", BIC_norm, "\n\n")
+
+cat("Bivariate Skew Normal:\n")
+cat("  LogLik:", as.numeric(logLik_sn), "\n  AIC:", AIC_sn, "\n  BIC:", BIC_sn, "\n\n")
+
+delta_AIC <- AIC_norm - AIC_sn
+delta_BIC <- BIC_norm - BIC_sn
+
+cat("AIC Difference (Normal - SkewNormal):", delta_AIC, "\n")
+cat("BIC Difference (Normal - SkewNormal):", delta_BIC, "\n")
+cat("Double Negative log - likelihood ratio :", 2*(logLik_sn-logLik_norm), "\n")
+cat("Loglikelihood ratio p-value:", pchisq(2*(logLik_sn-logLik_norm), 2, lower.tail=FALSE))
+```
+
+
+```{r}
+# Required packages
+library(tseries)   # jarque.bera.test
+library(nortest)   # ad.test, lillie.test
+
+# Function to run all four tests on one vector
+test_normality <- function(x) {
+  # Jarque-Bera
+  jb <- jarque.bera.test(x)$p.value
+  
+  # Anderson-Darling
+  ad <- ad.test(x)$p.value
+  
+  # Lilliefors
+  lillie <- lillie.test(x)$p.value
+  
+  # Pearson Chi-square (need bins)
+  h <- hist(x, breaks = "sturges", plot = FALSE)
+  observed <- h$counts
+  expected <- length(x) * diff(pnorm(h$breaks, mean(x), sd(x)))
+  chisq <- suppressWarnings(chisq.test(observed, p = expected/sum(expected))$p.value)
+  
+  return(c(JarqueBera = jb, AndersonDarling = ad, Lilliefors = lillie, PearsonChiSq = chisq))
+}
+
+# Apply to each column of log_data
+results <- sapply(log_data, test_normality)
+
+# Transpose for nicer display
+results <- t(results)
+results
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
